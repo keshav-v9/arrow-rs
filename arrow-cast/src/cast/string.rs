@@ -446,12 +446,26 @@ where
 
 /// A specified helper to cast from `GenericBinaryArray` to `GenericStringArray` when they have same
 /// offset size so re-encoding offset is unnecessary.
-fn extend_valid_utf8<'a, B, I>(builder: &mut B, iter: I)
+fn try_extend_valid_utf8<'a, B, I>(builder: &mut B, iter: I, safe: bool) -> Result<(), ArrowError>
 where
     B: Extend<Option<&'a str>>,
     I: Iterator<Item = Option<&'a [u8]>>,
 {
-    builder.extend(iter.map(|value| std::str::from_utf8(value?).ok()));
+    for value in iter {
+        match value {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(s) => builder.extend(std::iter::once(Some(s))),
+                Err(e) if !safe => {
+                    return Err(ArrowError::CastError(format!(
+                        "Cannot cast value to string: invalid UTF-8 sequence: {e}"
+                    )));
+                }
+                Err(_) => builder.extend(std::iter::once(None)),
+            },
+            None => builder.extend(std::iter::once(None)),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn cast_binary_to_string<O: OffsetSizeTrait>(
@@ -465,19 +479,20 @@ pub(crate) fn cast_binary_to_string<O: OffsetSizeTrait>(
 
     match GenericStringArray::<O>::try_from_binary(array.clone()) {
         Ok(a) => Ok(Arc::new(a)),
-        Err(e) => match cast_options.safe {
-            true => {
-                // Fallback to slow method to convert invalid sequences to nulls.
-                // Reserve only the bytes the offsets span, not the whole values buffer.
-                let offsets = array.offsets();
-                let data_len = (offsets.last() - offsets.first()).as_usize();
-                let mut builder = GenericStringBuilder::<O>::with_capacity(array.len(), data_len);
-
-                extend_valid_utf8(&mut builder, array.iter());
-                Ok(Arc::new(builder.finish()))
+        Err(e) => {
+            if !cast_options.safe && array.null_count() == 0 {
+                return Err(e);
             }
-            false => Err(e),
-        },
+            // Fallback to per-element validation so invalid UTF-8 sequences in masked null
+            // slots do not fail the cast, and (when safe=true) invalid non-null values become null.
+            // Reserve only the bytes the offsets span, not the whole values buffer.
+            let offsets = array.offsets();
+            let data_len = (offsets.last() - offsets.first()).as_usize();
+            let mut builder = GenericStringBuilder::<O>::with_capacity(array.len(), data_len);
+
+            try_extend_valid_utf8(&mut builder, array.iter(), cast_options.safe)?;
+            Ok(Arc::new(builder.finish()))
+        }
     }
 }
 
@@ -489,14 +504,14 @@ pub(crate) fn cast_binary_view_to_string_view(
 
     match array.clone().to_string_view() {
         Ok(result) => Ok(Arc::new(result)),
-        Err(error) => match cast_options.safe {
-            true => {
-                let mut builder = StringViewBuilder::with_capacity(array.len());
-                extend_valid_utf8(&mut builder, array.iter());
-                Ok(Arc::new(builder.finish()))
+        Err(error) => {
+            if !cast_options.safe && array.null_count() == 0 {
+                return Err(error);
             }
-            false => Err(error),
-        },
+            let mut builder = StringViewBuilder::with_capacity(array.len());
+            try_extend_valid_utf8(&mut builder, array.iter(), cast_options.safe)?;
+            Ok(Arc::new(builder.finish()))
+        }
     }
 }
 

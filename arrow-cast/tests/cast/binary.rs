@@ -593,3 +593,111 @@ fn test_binary_dicts_to_string_view() {
         assert_eq!(casted.as_ref(), &expected);
     }
 }
+
+#[test]
+fn test_cast_binary_with_masked_null_invalid_utf8_unsafe() {
+    let raw_values: Vec<&[u8]> = vec![b"hello", b"\xFF\xFE", b"world_long_string_value"];
+    let nulls = NullBuffer::from(vec![true, false, true]);
+
+    let binary = BinaryArray::try_new(
+        arrow_buffer::OffsetBuffer::from_lengths([5, 2, 23]),
+        Buffer::from_slice_ref(b"hello\xFF\xFEworld_long_string_value"),
+        Some(nulls.clone()),
+    )
+    .unwrap();
+    let large_binary = LargeBinaryArray::try_new(
+        arrow_buffer::OffsetBuffer::from_lengths([5, 2, 23]),
+        Buffer::from_slice_ref(b"hello\xFF\xFEworld_long_string_value"),
+        Some(nulls.clone()),
+    )
+    .unwrap();
+    let binary_view = {
+        let mut builder = BinaryViewBuilder::new();
+        for v in &raw_values {
+            builder.append_value(v);
+        }
+        let (views, buffers, _) = builder.finish().into_parts();
+        BinaryViewArray::try_new(views, buffers, Some(nulls.clone())).unwrap()
+    };
+
+    let options = CastOptions {
+        safe: false,
+        format_options: FormatOptions::default(),
+    };
+    let expected = StringArray::from(vec![Some("hello"), None, Some("world_long_string_value")]);
+
+    let arrays: [ArrayRef; 3] = [
+        Arc::new(binary.clone()),
+        Arc::new(large_binary.clone()),
+        Arc::new(binary_view),
+    ];
+
+    for array in &arrays {
+        for to_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let result = cast_with_options(array, &to_type, &options).unwrap();
+            assert_eq!(result.as_ref(), cast(&expected, &to_type).unwrap().as_ref());
+        }
+    }
+
+    // Sliced array with masked null invalid UTF-8
+    let sliced = binary.slice(1, 2);
+    let sliced_expected = StringArray::from(vec![None, Some("world_long_string_value")]);
+    for to_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        let result = cast_with_options(&sliced, &to_type, &options).unwrap();
+        assert_eq!(
+            result.as_ref(),
+            cast(&sliced_expected, &to_type).unwrap().as_ref()
+        );
+    }
+
+    // Non-null invalid UTF-8 still fails when safe: false
+    let non_null_invalid =
+        BinaryArray::from(vec![Some(b"ok".as_slice()), Some(b"\xFF".as_slice())]);
+    for to_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        assert!(cast_with_options(&non_null_invalid, &to_type, &options).is_err());
+    }
+
+    // All-null array with invalid UTF-8 in underlying buffer succeeds when safe: false
+    let all_nulls = NullBuffer::from(vec![false, false]);
+    let all_null_binary = BinaryArray::try_new(
+        arrow_buffer::OffsetBuffer::from_lengths([2, 2]),
+        Buffer::from_slice_ref(b"\xFF\xFE\x80\x81"),
+        Some(all_nulls),
+    )
+    .unwrap();
+    for to_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        let result = cast_with_options(&all_null_binary, &to_type, &options).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result.null_count(), 2);
+    }
+
+    // Dictionary with masked null invalid UTF-8 value casts to Utf8View when safe: false
+    let dict_values: [ArrayRef; 2] = [Arc::new(binary), Arc::new(large_binary)];
+    for values in dict_values {
+        let keys = Int32Array::from(vec![Some(0), Some(1), None, Some(2)]);
+        let dict = DictionaryArray::try_new(keys, Arc::clone(&values)).unwrap();
+        let result = cast_with_options(&dict, &DataType::Utf8View, &options).unwrap();
+        let expected_dict = StringViewArray::from(vec![
+            Some("hello"),
+            None,
+            None,
+            Some("world_long_string_value"),
+        ]);
+        assert_eq!(result.as_ref(), &expected_dict);
+
+        // Sparse keys (< half of values) take binary_dict_to_string_view path
+        let sparse_keys = Int32Array::from(vec![Some(2)]);
+        let sparse_dict = DictionaryArray::try_new(sparse_keys, values).unwrap();
+        let result = cast_with_options(&sparse_dict, &DataType::Utf8View, &options).unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &StringViewArray::from(vec![Some("world_long_string_value")])
+        );
+    }
+
+    // Dictionary with non-null invalid UTF-8 referenced by a key fails when safe: false
+    let invalid_dict_keys = Int32Array::from(vec![Some(0), Some(1)]);
+    let invalid_dict =
+        DictionaryArray::try_new(invalid_dict_keys, Arc::new(non_null_invalid)).unwrap();
+    assert!(cast_with_options(&invalid_dict, &DataType::Utf8View, &options).is_err());
+}

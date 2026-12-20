@@ -262,13 +262,20 @@ fn binary_dict_to_string_view<K: ArrowDictionaryKeyType, O: OffsetSizeTrait>(
             view_from_dict_values::<K, GenericBinaryType<O>, StringViewType>(keys, values)
         }
         Err(e) => {
-            if !cast_options.safe {
+            if !cast_options.safe && values.null_count() == 0 {
                 return Err(e);
             }
-            // safe=true: validate each dictionary value individually so we can nullify
-            // only the rows whose key points to a null or invalid UTF-8 value.
-            let valid: Vec<bool> = (0..values.len())
-                .map(|i| !values.is_null(i) && std::str::from_utf8(values.value(i)).is_ok())
+            // Validate each non-null dictionary value individually so masked null dictionary
+            // entries containing invalid UTF-8 do not fail unsafe casts, and (when safe=true)
+            // rows pointing to null or invalid UTF-8 values become null.
+            let valid: Vec<Result<bool, std::str::Utf8Error>> = (0..values.len())
+                .map(|i| {
+                    if values.is_null(i) {
+                        Ok(false)
+                    } else {
+                        std::str::from_utf8(values.value(i)).map(|_| true)
+                    }
+                })
                 .collect();
 
             let value_buffer = values.values();
@@ -282,26 +289,36 @@ fn binary_dict_to_string_view<K: ArrowDictionaryKeyType, O: OffsetSizeTrait>(
                         let idx = v.to_usize().ok_or_else(|| {
                             ArrowError::ComputeError("Invalid dictionary index".to_string())
                         })?;
-                        let is_valid = *valid.get(idx).ok_or_else(|| {
+                        let entry = valid.get(idx).ok_or_else(|| {
                             ArrowError::InvalidArgumentError(format!(
                                 "Dictionary key {idx} out of bounds for dictionary values of length {}",
                                 valid.len()
                             ))
                         })?;
-                        if is_valid {
-                            // Safety:
-                            // (1) `idx` and `idx + 1` are in bounds, checked above
-                            // (2) offsets are monotonically increasing, so end >= offset
-                            // (3) the slice [offset..end] is within the buffer
-                            // (4) the bytes are valid UTF-8, checked above
-                            unsafe {
-                                let offset = value_offsets.get_unchecked(idx).as_usize();
-                                let end = value_offsets.get_unchecked(idx + 1).as_usize();
-                                let length = end - offset;
-                                builder.append_view_unchecked(0, offset as u32, length as u32);
+                        match entry {
+                            Ok(true) => {
+                                // Safety:
+                                // (1) `idx` and `idx + 1` are in bounds, checked above
+                                // (2) offsets are monotonically increasing, so end >= offset
+                                // (3) the slice [offset..end] is within the buffer
+                                // (4) the bytes are valid UTF-8, checked above
+                                unsafe {
+                                    let offset = value_offsets.get_unchecked(idx).as_usize();
+                                    let end = value_offsets.get_unchecked(idx + 1).as_usize();
+                                    let length = end - offset;
+                                    builder.append_view_unchecked(0, offset as u32, length as u32);
+                                }
                             }
-                        } else {
-                            builder.append_null();
+                            Ok(false) => builder.append_null(),
+                            Err(utf8_err) => {
+                                if cast_options.safe {
+                                    builder.append_null();
+                                } else {
+                                    return Err(ArrowError::CastError(format!(
+                                        "Cannot cast value to string: invalid UTF-8 sequence: {utf8_err}"
+                                    )));
+                                }
+                            }
                         }
                     }
                     None => builder.append_null(),
